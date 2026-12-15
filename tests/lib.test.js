@@ -13,6 +13,12 @@ import {
   toCsv,
   badgeInfo,
   bumpCalls,
+  createCallReservation,
+  SAFE_LIMIT,
+  DAILY_LIMIT,
+  DASHBOARD_BUDGET,
+  changeScope,
+  completeHistory,
   callsPerCheck,
   callsToday,
   dayLabel,
@@ -37,6 +43,19 @@ import {
 const kst = (text) => Date.parse(`${text}+09:00`);
 
 const ME = 'A1';
+test('concurrent callers share the final daily slot and recover after rejection', async () => {
+  let calls = bumpCalls(null, Date.now(), SAFE_LIMIT - 1);
+  const reserve = createCallReservation({
+    async get() { return { calls }; },
+    async set(next) { calls = next.calls; }
+  });
+  const results = await Promise.allSettled([reserve(), reserve()]);
+  assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected']);
+  assert.equal(calls.count, SAFE_LIMIT);
+  calls = null;
+  await reserve();
+  assert.equal(calls.count, 1);
+});
 const near = (id, price, dist, name = id) => ({ id, name, brand: 'GSC', addr: '', price, dist });
 
 function firstSnapshot() {
@@ -258,10 +277,10 @@ test('하루 기록은 오늘 칸을 덮어쓰고 내 주유소와 감시 주유
   const { state } = firstSnapshot();
   const settings = { products: ['B027'], station: { id: ME }, watched: ['A2'] };
   const history = recordDay(null, state, settings, kst('2026-11-10T09:10:00'));
-  assert.deepEqual(history.days['2026-11-10'].B027, { p: { A1: 1799, A2: 1787 }, avg: 1832.77, min: 1787 });
+  assert.deepEqual(history.days['2026-11-10'].B027, { p: { A1: 1799, A2: 1787 }, avg: 1832.77, areaCode: null, min: 1787 });
 });
 
-test('시·군 일일 평균을 읽고, 지역이 바뀌면 이전 평균을 버린다', () => {
+test('시·군 일일 평균을 읽고, 지역이 바뀌면 이전 평균을 분리한다', () => {
   const daily = parseAreaDaily({ RESULT: { OIL: [
     { DATE: '20261118', PRODCD: 'B027', PRICE: '1830.5' },
     { DATE: '20261118', PRODCD: 'K015', PRICE: '1000' },
@@ -276,7 +295,7 @@ test('시·군 일일 평균을 읽고, 지역이 바뀌면 이전 평균을 버
   assert.equal(areaBackfillDate(mergeArea(null, { '2026-08-20': { B027: 1 } }, '0601'), now), null);
 });
 
-test('날짜별 추이는 지금 가격에서 변동을 되돌려 그날 마지막 가격을 구한다', () => {
+test('추이는 변동과 현재 표 사이의 동일 가격만 채우고 첫 확인 전으로 역산하지 않는다', () => {
   const now = kst('2026-11-19T10:00:00');
   const state = {
     ...emptyState(),
@@ -297,8 +316,84 @@ test('날짜별 추이는 지금 가격에서 변동을 되돌려 그날 마지�
   assert.deepEqual(series.map((row) => [row.date, row.mine, row.rival, row.rivalId, row.avg]), [
     ['2026-11-15', 1810, 1805, 'A2', 1840],
     ['2026-11-16', null, null, null, null],
-    ['2026-11-17', 1800, 1795, 'A2', null],
-    ['2026-11-18', 1790, 1795, 'A2', 1828],
+    ['2026-11-17', null, 1800, 'A3', null],
+    ['2026-11-18', 1790, 1800, 'A3', 1828],
     ['2026-11-19', 1790, 1780, 'A2', 1825]
   ]);
+});
+
+test('시·군 변경 시 이전 지역의 평균과 새 평균을 섞지 않고 주유소 이력을 유지한다', () => {
+  const now = kst('2026-11-19T10:00:00');
+  const state = firstSnapshot().state;
+  state.events = [{ at: now, id: ME, prod: 'B027', from: 1750, to: 1780 }];
+  state.stationEvents = [{ at: now, id: 'A2', kind: 'new' }];
+  const history = {
+    days: { '2026-11-18': { B027: { p: { A1: 1750 }, avg: 1777 } } },
+    areaCode: '0601', area: { '2026-11-18': { B027: 1775 } }, areaUpdatedOn: '2026-11-19'
+  };
+  const first = { city: { code: '0601' } };
+  const second = { city: { code: '0602' } };
+  const changed = changeScope(state, history, first, second);
+  assert.deepEqual(changed.state.events, state.events);
+  assert.deepEqual(changed.state.stationEvents, state.stationEvents);
+  assert.deepEqual(changed.state.prices, {});
+  assert.equal(changed.history.areaUpdatedOn, null);
+  const [row] = dailySeries(changed.state, changed.history, 'B027', { myId: ME, dates: lastDays(now, 2), now });
+  assert.equal(row.mine, 1750);
+  assert.equal(row.avg, null);
+  assert.deepEqual(changeScope(changed.state, changed.history, second, first).history.area, history.area);
+});
+
+test('기존 기록 우선, 앞뒤 가격이 다르거나 한쪽만 확인된 곳은 비워 둔다', () => {
+  const now = kst('2026-11-19T10:00:00');
+  const state = { ...emptyState(), fetchedAt: now, prices: { B027: { A1: 1700, R: 1680 } },
+    events: [{ at: now - 2 * 86400e3, id: ME, prod: 'B027', from: 1800, to: 1710 }] };
+  const history = { days: { '2026-11-17': { B027: { p: { A1: 1705 } } } } };
+  const rows = dailySeries(state, history, 'B027', { myId: ME, watched: ['R'], dates: lastDays(now, 3), now });
+  assert.deepEqual(rows.map(r => [r.mine, r.rival]), [[1705, null], [null, null], [1700, 1680]]);
+});
+
+test('화면 밖의 경계도 이용해 연속 공백을 채우고 주유소별로 최저가를 다시 계산한다', () => {
+  const now = kst('2026-12-07T12:10:00');
+  const state = emptyState();
+  const history = { days: {
+    '2026-12-04': { B027: { p: { A1: 1799, R: 1788, X: 1750 } }, D047: { p: { A1: 1829 } } },
+    '2026-12-05': { B027: { p: { Y: 1795 }, avg: 1811, min: 1777 } },
+    '2026-12-07': { B027: { p: { A1: 1799, R: 1788, Z: 1750 } }, D047: { p: { A1: 1814 } } }
+  } };
+  const settings = { station: { id: ME }, watched: ['R', 'X', 'Y', 'Z'] };
+  const opts = { myId: ME, watched: settings.watched, dates: ['2026-12-05', '2026-12-06'], now };
+  const series = dailySeries(state, history, 'B027', opts);
+  assert.deepEqual(series.map(r => [r.mine, r.rival, r.rivalId, r.avg]), [
+    [1799, 1788, 'R', 1811], [1799, 1788, 'R', null]
+  ]);
+  assert.deepEqual(dailySeries(state, history, 'D047', opts).map(r => r.mine), [null, null]);
+  const saved = completeHistory(history, state, settings, now);
+  assert.deepEqual(saved.days['2026-12-05'].B027.p, { A1: 1799, R: 1788, Y: 1795 });
+  assert.equal(saved.days['2026-12-05'].B027.min, 1777);
+  assert.deepEqual(saved.days['2026-12-06'].B027.p, { A1: 1799, R: 1788 });
+  assert.deepEqual(completeHistory(saved, state, settings, now), saved);
+  assert.deepEqual(dailySeries(state, saved, 'B027', opts), series);
+  assert.equal(history.days['2026-12-06'], undefined);
+  assert.deepEqual(state.events, []);
+});
+
+test('당일 가격이 다시 바뀌면 이전 보완값을 철회하고 실제 관측은 보존한다', () => {
+  const now = kst('2026-11-29T12:10:00');
+  const settings = { station: { id: ME }, watched: ['R'], products: ['B027'] };
+  const history = { days: {
+    '2026-11-27': { B027: { p: { A1: 1799, R: 1788 } } },
+    '2026-11-28': { B027: { p: { R: 1750 } } }
+  } };
+  const state = { ...emptyState(), fetchedAt: now, prices: { B027: { A1: 1799, R: 1788 } } };
+  const first = recordDay(history, state, settings, now);
+  assert.deepEqual(first.days['2026-11-28'].B027.p, { A1: 1799, R: 1750 });
+  const later = { ...state, fetchedAt: now + 3600e3, prices: { B027: { A1: 1759, R: 1788 } } };
+  const revised = recordDay(first, later, settings, later.fetchedAt);
+  assert.deepEqual(revised.days['2026-11-28'].B027, { p: { R: 1750 } });
+});
+
+test('같은 키를 사용하는 대시보드 일일 한도만큼 남긴다', () => {
+  assert.equal(DASHBOARD_BUDGET, 120);
+  assert.equal(SAFE_LIMIT + DASHBOARD_BUDGET, DAILY_LIMIT);
 });

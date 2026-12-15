@@ -115,7 +115,8 @@
         },
         async set(values) {
           Object.assign(store, values);
-          for (const listener of listeners) listener({}, 'local');
+          const changes = Object.fromEntries(Object.entries(values).map(([key, newValue]) => [key, { newValue }]));
+          for (const listener of listeners) listener(changes, 'local');
         },
         async remove(keys) {
           for (const key of [].concat(keys)) delete store[key];
@@ -125,6 +126,8 @@
     },
     runtime: {
       async sendMessage(message) {
+        if (message.type === 'settingsChanged') await window.chrome.storage.local.set({ settings: message.settings });
+        if (message.type === 'restore') await window.chrome.storage.local.set(message.data);
         if (message.type === 'toggleWatch') {
           const watched = new Set(store.settings.watched || []);
           if (watched.has(message.id)) watched.delete(message.id); else watched.add(message.id);

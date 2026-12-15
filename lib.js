@@ -30,7 +30,9 @@ export const BRANDS = {
 export const UPDATE_HOURS = [1, 2, 9, 12, 16, 19];
 export const SLOT_DELAY_MS = 10 * 60 * 1000;
 export const DAILY_LIMIT = 300;
-export const SAFE_LIMIT = 280;
+// 같은 키를 쓰는 osong-dashboard/dash/fetch_prices.py의 DAILY_BUDGET을 남긴다.
+export const DASHBOARD_BUDGET = 120;
+export const SAFE_LIMIT = DAILY_LIMIT - DASHBOARD_BUDGET;
 // 변동 기록은 90일 동안 남긴다. 저장 공간을 지키려고 개수에도 넉넉한 상한을 둔다.
 export const EVENT_KEEP_DAYS = 90;
 export const MAX_EVENTS = 5000;
@@ -58,6 +60,14 @@ export const DEFAULT_SETTINGS = {
 export function emptyState() {
   return {
     fetchedAt: 0,
+    attemptedAt: 0,
+    checked: {},
+    gaps: {},
+    missingAverages: [],
+    retried: false,
+    nearIds: {},
+    centerCoverage: {},
+    pendingPrices: {},
     stations: {},
     prices: {},
     changes: {},
@@ -204,6 +214,23 @@ export function callsToday(calls, now) {
   return calls && calls.date === kstDate(now) ? calls.count : 0;
 }
 
+// Only serialize the counter update. Network requests may still overlap.
+export function createCallReservation(storage) {
+  let tail = Promise.resolve();
+  return () => {
+    const reservation = tail.then(async () => {
+      const { calls } = await storage.get('calls');
+      const now = Date.now();
+      if (callsToday(calls, now) >= SAFE_LIMIT) {
+        throw new Error(`오늘 오피넷 호출이 ${SAFE_LIMIT}건에 도달했습니다.`);
+      }
+      await storage.set({ calls: bumpCalls(calls, now) });
+    });
+    tail = reservation.catch(() => {});
+    return reservation;
+  };
+}
+
 export function distanceBetween(a, b) {
   if (!a || !b) return null;
   const dx = Number(a.x) - Number(b.x);
@@ -254,10 +281,33 @@ export function parseAverages(json) {
   if (!Array.isArray(list)) return result;
   for (const raw of list) {
     const price = Number(raw.PRICE);
-    if (!raw.PRODCD || !Number.isFinite(price)) continue;
+    if (!raw.PRODCD || !Number.isFinite(price) || price <= 0) continue;
     result[raw.PRODCD] = { price, diff: Number(raw.DIFF) || 0 };
   }
   return result;
+}
+
+// 조회 조건이 달라지면 현재 표만 비운다. 과거 기록과 주유소 이름은 ID 기준으로 유지한다.
+export function changeScope(state, history, previous, next) {
+  const scope = (s) => JSON.stringify([
+    s.station?.id, s.radius, (s.extraCenters || []).map(c => c.id),
+    s.products, s.city?.code, s.taxfreeArea?.code, s.taxfreeProducts
+  ]);
+  if (scope(previous) === scope(next)) return { state, history };
+  const cleared = {
+    ...emptyState(), stations: state.stations, events: state.events, stationEvents: state.stationEvents,
+    unseen: state.unseen, unseenStations: state.unseenStations
+  };
+  if (previous.station?.id === next.station?.id) {
+    for (const prod of [...(next.products || []), ...(next.taxfreeProducts || [])]) {
+      cleared.pendingPrices[prod] = { ...state.pendingPrices?.[prod], ...state.prices[prod] };
+    }
+  }
+  if (previous.city?.code !== next.city?.code) {
+    history = { ...history, legacyAreaCode: history.legacyAreaCode ?? previous.city?.code ?? null };
+    history = mergeArea(history, {}, next.city?.code ?? null);
+  }
+  return { state: cleared, history };
 }
 
 // fetched: { lists: {제품: {near: [], top: []}}, average: {제품: {price, diff}} }
@@ -270,14 +320,24 @@ export function mergeSnapshot(prev, fetched, now) {
     prices: { ...base.prices },
     changes: { ...base.changes },
     top: { ...base.top },
-    average: { ...base.average, ...(fetched.average || {}) }
+    checked: { ...base.checked },
+    nearIds: { ...base.nearIds },
+    centerCoverage: { ...base.centerCoverage },
+    pendingPrices: { ...base.pendingPrices },
+    average: fetched.average ?? base.average
   };
   const events = [];
   for (const [prod, lists] of Object.entries(fetched.lists || {})) {
     const near = lists.near || [];
     const top = lists.top || [];
+    // 1.5 백업은 제품별 시각이 없다. 첫 부분 실패 때 직전 시각을 유지한다.
+    if (!state.checked[prod] && base.prices[prod]) state.checked[prod] = base.fetchedAt;
     if (!near.length && !top.length) continue;
-    const before = state.prices[prod] || {};
+    state.checked[prod] = now;
+    state.fetchedAt = now;
+    if (PRODUCTS[prod]) state.nearIds[prod] = near.map(station => station.id);
+    if (lists.coverage) state.centerCoverage[prod] = lists.coverage;
+    const before = { ...base.pendingPrices[prod], ...state.prices[prod] };
     const after = {};
     const changes = { ...(state.changes[prod] || {}) };
     for (const station of [...near, ...top]) {
@@ -297,24 +357,28 @@ export function mergeSnapshot(prev, fetched, now) {
       }
     }
     state.prices[prod] = after;
+    // 부분 실패 때 빠진 곳은 현재 순위에서 제외하되 복구 시 변동 비교에 쓴다.
+    if (fetched.gaps?.[prod]) {
+      state.pendingPrices[prod] = Object.fromEntries(Object.entries(before).filter(([id]) => after[id] === undefined));
+    } else {
+      delete state.pendingPrices[prod];
+    }
     state.changes[prod] = changes;
-    if (top.length) state.top[prod] = top.map((station) => station.id);
+    state.top[prod] = top.map((station) => station.id);
   }
   state.events = pruneEvents([...events, ...base.events], now);
 
   // 반경 안 주유소 명단: 일반 제품의 반경 검색 결과만 쓴다(시 최저가 목록·면세유는 뺀다).
-  const regular = Object.keys(fetched.lists || {}).filter((prod) => PRODUCTS[prod]);
+  const regular = fetched.products || Object.keys(fetched.lists || {}).filter((prod) => PRODUCTS[prod]);
   const nearInfo = {};
-  let complete = regular.length > 0;
+  const complete = regular.every(prod => state.nearIds[prod]?.length && !fetched.gaps?.[prod]);
   for (const prod of regular) {
-    const near = fetched.lists[prod].near || [];
-    if (!near.length) complete = false;
-    for (const station of near) {
-      if (!nearInfo[station.id]) nearInfo[station.id] = { name: station.name, brand: station.brand };
+    for (const id of state.nearIds[prod] || []) {
+      if (complete || fetched.lists[prod]?.near?.length) nearInfo[id] = state.stations[id];
     }
   }
   let stationEvents = [];
-  if (Object.keys(nearInfo).length) {
+  if (Object.values(fetched.lists || {}).some(list => list.near?.length) && Object.keys(nearInfo).length) {
     const rosterKey = [...regular].sort().join(',');
     const result = updateRoster(base.roster, nearInfo, now, { complete, reseed: base.rosterKey !== rosterKey });
     state.roster = result.roster;
@@ -322,14 +386,14 @@ export function mergeSnapshot(prev, fetched, now) {
     stationEvents = result.events;
   }
   state.stationEvents = pruneStationEvents([...stationEvents, ...(base.stationEvents || [])], now);
-  state.fetchedAt = now;
   state.lastError = null;
   return { state, events, stationEvents };
 }
 
 export function defaultWatched(state, myId, radius = DEFAULT_WATCH_RADIUS) {
+  const current = new Set(Object.values(state.prices).flatMap(prices => Object.keys(prices)));
   return Object.entries(state.stations)
-    .filter(([id, station]) => id !== myId && station.dist !== null && station.dist <= radius)
+    .filter(([id, station]) => current.has(id) && id !== myId && station.dist !== null && station.dist <= radius)
     .sort((a, b) => a[1].dist - b[1].dist)
     .map(([id]) => id);
 }
@@ -403,6 +467,9 @@ export function eventText(event) {
 // 툴바 배지: 첫 번째 제품 기준으로 감시 주유소 최저가와 내 가격의 차이.
 export function badgeInfo(state, settings) {
   const prod = (settings.products || [])[0];
+  if (state.lastError || state.gaps?.[prod]) {
+    return { text: '!', alert: true, title: state.lastError?.message || `${PRODUCT_NAMES[prod]} 일부 가격 미확인` };
+  }
   const myId = settings.station && settings.station.id;
   const prices = state.prices[prod] || {};
   const mine = prices[myId];
@@ -462,7 +529,7 @@ export function eventsCsvRows(events, { stations = {}, watched = [], myId = null
 
 // ───────── 날짜별 추이 ─────────
 // history = {
-//   days: { 'YYYY-MM-DD': { 제품: { p: {주유소: 가격}, avg, min } } }  그날 마지막 확인 때의 내 주유소·감시 주유소 가격
+//   days: { 'YYYY-MM-DD': { 제품: { p: {주유소: 가격}, avg, min, filled?: 보완한 주유소 ID[] } } }
 //   area: { 'YYYY-MM-DD': { 제품: 평균가격 } }                          오피넷이 확정한 시·군 일일 평균
 //   areaCode, areaUpdatedOn, areaBackfillDone, areaTriedAt
 // }
@@ -484,21 +551,27 @@ export function recordDay(history, state, settings, now) {
   const day = { ...(base.days[today] || {}) };
   for (const prod of settings.products || []) {
     const prices = state.prices[prod];
-    if (!prices || !Object.keys(prices).length) continue;
-    const p = {};
+    if (!prices || !Object.keys(prices).length || (state.checked?.[prod] ?? state.fetchedAt) !== now) {
+      if (state.averageAt === now && state.average[prod] && day[prod]) {
+        day[prod] = { ...day[prod], avg: state.average[prod].price, areaCode: settings.city?.code ?? null };
+      }
+      continue;
+    }
+    const p = { ...day[prod]?.p };
     for (const id of ids) if (prices[id] !== undefined) p[id] = prices[id];
     day[prod] = {
       p,
-      avg: state.average[prod] ? state.average[prod].price : null,
+      avg: !state.averageAt || kstDate(state.averageAt) === today ? state.average[prod]?.price ?? null : null,
+      areaCode: settings.city?.code ?? null,
       min: Math.min(...Object.values(prices))
     };
   }
   const keepFrom = shiftDate(today, -(HISTORY_KEEP_DAYS - 1));
-  return {
+  return completeHistory({
     ...base,
     days: pruneDates({ ...base.days, [today]: day }, keepFrom),
     area: pruneDates(base.area, keepFrom)
-  };
+  }, state, settings, now);
 }
 
 function isoDate(text) {
@@ -520,13 +593,19 @@ export function parseAreaDaily(json) {
   return result;
 }
 
-// 시·군이 바뀌면 이전 평균은 버린다.
+// 이전 지역의 일일 평균은 별도로 보관한다. 되돌아오면 다시 쓸 수 있다.
 export function mergeArea(history, daily, areaCode) {
   const base = { ...emptyHistory(), ...(history || {}) };
-  const area = base.areaCode === areaCode ? { ...base.area } : {};
+  if (base.areaCode !== areaCode) {
+    const otherAreas = { ...base.otherAreas };
+    if (base.areaCode) otherAreas[base.areaCode] = base.area;
+    base.area = otherAreas[areaCode] || {};
+    delete otherAreas[areaCode];
+    Object.assign(base, { otherAreas, areaCode, areaBackfillDone: false, areaTriedAt: 0, areaUpdatedOn: null });
+  }
+  const area = { ...base.area };
   for (const [date, prices] of Object.entries(daily)) area[date] = { ...(area[date] || {}), ...prices };
-  const reset = base.areaCode !== areaCode;
-  return { ...base, area, areaCode, areaBackfillDone: reset ? false : base.areaBackfillDone };
+  return { ...base, area };
 }
 
 // 과거 평균을 채울 때 다음에 물어볼 날짜(YYYYMMDD). 이미 다 채웠으면 null.
@@ -539,51 +618,109 @@ export function areaBackfillDate(history, now, days = EVENT_KEEP_DAYS) {
   return shiftDate(dates[0], -1).replace(/-/g, '');
 }
 
-// 한 제품의 날짜별 값. dates는 오래된 날부터.
-// 변동 기록이 있는 기간은 지금 가격에서 변동을 거꾸로 되돌려 그날 마지막 가격을 구하고,
-// 그보다 오래된 날은 저장해 둔 하루 기록을 쓴다.
+// 한 주유소의 같은 제품만 비교한다. 화면에 보이는 기간 밖의 기록도 경계로 쓴다.
+function productDays(state, days, prod, ids, now) {
+  const observed = {};
+  for (const event of state.events || []) {
+    if (event.prod !== prod) continue;
+    const day = observed[kstDate(event.at)] ??= {};
+    day[event.id] ??= event.to; // 변동은 최신순
+  }
+  for (const [date, day] of Object.entries(days)) {
+    const snapshot = day[prod];
+    if (!snapshot) continue;
+    const actual = { ...snapshot.p };
+    // 오늘 가격이 다시 바뀌어도 이전 보완값이 다음 계산의 근거가 되지 않게 한다.
+    for (const id of snapshot.filled || []) delete actual[id];
+    observed[date] = { ...observed[date], ...actual };
+  }
+  const checked = state.checked?.[prod] ?? state.fetchedAt;
+  if (checked) {
+    const date = kstDate(checked);
+    observed[date] = { ...observed[date], ...state.prices?.[prod] };
+  }
+  const dates = lastDays(now, HISTORY_KEEP_DAYS);
+  const filled = {};
+  for (const id of ids) {
+    let previous = -1;
+    for (let i = 0; i < dates.length; i += 1) {
+      const price = observed[dates[i]]?.[id];
+      if (!Number.isFinite(price) || price <= 0) continue;
+      if (previous >= 0 && observed[dates[previous]][id] === price) {
+        for (let j = previous + 1; j < i; j += 1) {
+          (filled[dates[j]] ??= {})[id] = price;
+        }
+      }
+      previous = i;
+    }
+  }
+  return { observed, filled };
+}
+
+// 일별 기록과 백업에도 같은 값을 남긴다. 조회 시각, 가격 변동, 알림은 만들지 않는다.
+export function completeHistory(history, state, settings, now) {
+  const days = { ...history.days };
+  const tracked = [settings.station?.id, ...(settings.watched || [])].filter(Boolean);
+  for (const prod of Object.keys(PRODUCTS)) {
+    const ids = new Set(tracked);
+    const previous = [];
+    for (const [date, day] of Object.entries(days)) {
+      const snapshot = day[prod];
+      if (!snapshot) continue;
+      for (const id of Object.keys(snapshot.p || {})) ids.add(id);
+      if (snapshot.filled?.length) previous.push(date);
+    }
+    const { filled } = productDays(state, days, prod, ids, now);
+    for (const date of new Set([...previous, ...Object.keys(filled)])) {
+      const day = { ...days[date] };
+      const snapshot = { ...day[prod] };
+      const p = { ...snapshot.p };
+      for (const id of snapshot.filled || []) delete p[id];
+      delete snapshot.filled;
+      if (filled[date]) snapshot.filled = Object.keys(filled[date]);
+      snapshot.p = { ...p, ...filled[date] };
+      if (Object.keys(snapshot.p).length || snapshot.avg != null || snapshot.min != null) day[prod] = snapshot;
+      else delete day[prod];
+      if (Object.keys(day).length) days[date] = day;
+      else delete days[date];
+    }
+  }
+  return { ...history, days };
+}
+
 export function dailySeries(state, history, prod, { myId, watched = [], dates, now }) {
   const today = kstDate(now);
   const hist = { ...emptyHistory(), ...(history || {}) };
   const rivals = (watched || []).filter((id) => id !== myId);
-  const oldestEvent = state.events.length ? kstDate(state.events[state.events.length - 1].at) : null;
-  const start = oldestEvent || (state.fetchedAt ? kstDate(state.fetchedAt) : null);
-  const events = state.events.filter((event) => event.prod === prod);
-  const current = { ...(state.prices[prod] || {}) };
-  let index = 0;
+  const { observed, filled } = productDays(state, hist.days, prod, new Set([myId, ...rivals]), now);
+  const averageAt = state.averageAt ?? state.fetchedAt;
+  const averageDay = averageAt ? kstDate(averageAt) : null;
   const rows = [];
-  for (const date of [...dates].sort().reverse()) {
+  for (const date of [...dates].sort()) {
     if (date > today) continue;
-    while (index < events.length && kstDate(events[index].at) > date) {
-      current[events[index].id] = events[index].from;
-      index += 1;
-    }
     const snapshot = (hist.days[date] || {})[prod] || null;
-    let prices = null;
-    if (start && date >= start && Object.keys(current).length) prices = current;
-    else if (snapshot) prices = snapshot.p;
+    const prices = { ...filled[date], ...observed[date] };
     let rival = null;
     let rivalId = null;
-    if (prices) {
-      for (const id of rivals) {
-        const price = prices[id];
-        if (price !== undefined && (rival === null || price < rival)) {
-          rival = price;
-          rivalId = id;
-        }
+    for (const id of rivals) {
+      const price = prices[id];
+      if (price !== undefined && (rival === null || price < rival)) {
+        rival = price;
+        rivalId = id;
       }
     }
     const areaAvg = (hist.area[date] || {})[prod];
-    const nowAvg = date === today && state.average[prod] ? state.average[prod].price : null;
+    const nowAvg = date === averageDay ? state.average[prod]?.price : null;
+    const savedAvg = (snapshot?.areaCode ?? hist.legacyAreaCode ?? hist.areaCode) === hist.areaCode ? snapshot?.avg : null;
     rows.push({
       date,
-      mine: prices && prices[myId] !== undefined ? prices[myId] : null,
+      mine: prices[myId] ?? null,
       rival,
       rivalId,
-      avg: areaAvg ?? nowAvg ?? (snapshot ? snapshot.avg : null)
+      avg: areaAvg ?? nowAvg ?? savedAvg ?? null
     });
   }
-  return rows.reverse();
+  return rows;
 }
 
 // 최근 n일 날짜(오래된 날부터).
@@ -678,18 +815,21 @@ export function reactionsTo(events, prod, myId, ids) {
     if (id === myId) continue;
     rows[id] = { id, up: { followed: 0, lagSum: 0 }, down: { followed: 0, lagSum: 0 } };
   }
-  for (const move of mine) {
-    const dir = directionOf(move);
-    const key = dir > 0 ? 'up' : 'down';
-    const answered = new Set();
-    for (const event of list) {
-      if (event.at <= move.at) continue;
-      if (event.at - move.at > WAVE_WINDOW_MS) break;
-      if (!rows[event.id] || answered.has(event.id) || directionOf(event) !== dir) continue;
-      answered.add(event.id);
-      rows[event.id][key].followed += 1;
-      rows[event.id][key].lagSum += event.at - move.at;
+  // 내 다음 변동부터는 이전 변동의 반응으로 세지 않는다. 같은 시각은 순서 불명이다.
+  let index = -1;
+  const answered = new Set();
+  for (const event of list) {
+    while (mine[index + 1]?.at <= event.at) {
+      index += 1;
+      answered.clear();
     }
+    const move = mine[index];
+    if (!move || event.at === move.at || event.at - move.at > WAVE_WINDOW_MS) continue;
+    if (!rows[event.id] || answered.has(event.id) || directionOf(event) !== directionOf(move)) continue;
+    answered.add(event.id);
+    const part = rows[event.id][directionOf(move) > 0 ? 'up' : 'down'];
+    part.followed += 1;
+    part.lagSum += event.at - move.at;
   }
   const result = Object.values(rows).map((row) => ({
     id: row.id,

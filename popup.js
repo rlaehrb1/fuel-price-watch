@@ -1,6 +1,6 @@
 import {
   BRANDS,
-  DAILY_LIMIT,
+  SAFE_LIMIT,
   DEFAULT_SETTINGS,
   EVENT_KEEP_DAYS,
   PRODUCTS,
@@ -113,7 +113,7 @@ async function load() {
   view.details = { ...emptyDetails(), ...(stored.stationDetails || {}) };
   view.calls = stored.calls || null;
   view.paused = stored.paused === true;
-  if (!view.tab || (view.tab !== TAXFREE_TAB && !view.settings.products.includes(view.tab))) {
+  if (!view.tab || (view.tab === TAXFREE_TAB ? !hasTaxfree() : !view.settings.products.includes(view.tab))) {
     view.tab = view.settings.products[0] || TAXFREE_TAB;
   }
   if (!view.settings.products.includes(view.trendTab)) view.trendTab = view.settings.products[0] || null;
@@ -157,7 +157,9 @@ function render() {
   const { settings, state } = view;
   const now = Date.now();
   $('stationName').textContent = settings.station ? settings.station.name : '주유소 가격 감시';
-  $('checkedAt').textContent = state.fetchedAt ? `${formatWhen(state.fetchedAt, now)} 확인` : '아직 확인하지 않음';
+  const prod = view.mode === 'prices' ? currentProduct() : null;
+  const checked = prod ? state.checked[prod] ?? (state.prices[prod] ? state.fetchedAt : 0) : state.fetchedAt;
+  $('checkedAt').textContent = checked ? `${formatWhen(checked, now)} 확인` : '아직 확인하지 않음';
   renderPause();
   renderNotice();
   renderSwitch(now);
@@ -172,7 +174,11 @@ function render() {
   else if (view.mode === 'trend') renderTrend(now);
   else renderRivals(now);
 
-  $('calls').textContent = `오늘 오피넷 호출 ${callsToday(view.calls, now)} / ${DAILY_LIMIT}`;
+  renderCalls(now);
+}
+
+function renderCalls(now) {
+  $('calls').textContent = `오늘 확장 호출 ${callsToday(view.calls, now)} / ${SAFE_LIMIT}`;
 }
 
 function renderNotice() {
@@ -182,9 +188,19 @@ function renderNotice() {
   let error = false;
   if (!settings.apiKey || !settings.station) {
     text = '설정에서 API 키와 내 주유소를 먼저 정해 주세요.';
-  } else if (!text && state.lastError) {
+  } else if (state.lastError) {
     text = `${formatKst(state.lastError.at)} 확인 실패: ${state.lastError.message}`;
     error = true;
+  } else {
+    const gaps = Object.keys(state.gaps);
+    const names = codes => codes.map(code => PRODUCT_NAMES[code] || code).join(', ');
+    const warnings = [];
+    if (gaps.length) warnings.push(`가격 일부 미확인(${names(gaps)})`);
+    if (state.missingAverages.length) warnings.push(`시·군 평균 미확인(${names(state.missingAverages)})`);
+    if (warnings.length) {
+      text = warnings.join(' · ');
+      error = true;
+    }
   }
   notice.hidden = !text;
   notice.textContent = text;
@@ -814,7 +830,7 @@ function renderTrendSummary(series) {
     if (!both.length) continue;
     const latest = both[both.length - 1];
     const average = both.reduce((sum, row) => sum + row.mine - row[key], 0) / both.length;
-    lines.push([`${name}보다 지금 `, el('b', '', gapText(latest.mine - latest[key])), ` · 기간 평균 ${gapText(average)}`]);
+    lines.push([`${name}보다 ${latest.date.slice(5)} 기준 `, el('b', '', gapText(latest.mine - latest[key])), ` · 기간 평균 ${gapText(average)}`]);
   }
   lines.forEach((parts, index) => {
     if (index) box.append(el('br'));
@@ -1145,7 +1161,8 @@ $('refresh').addEventListener('click', async () => {
   view.message = '';
   try {
     const result = await send({ type: 'refresh' });
-    if (!result.ok) view.message = '';
+    if (!result.ok) view.message = result.error;
+    else if (result.partial) view.message = '';
     else if (result.skipped && result.reason) view.message = result.reason;
     else if (!result.skipped) view.message = result.changed ? `가격 변동 ${result.changed}건을 찾았습니다.` : '가격이 바뀐 곳이 없습니다.';
   } finally {
@@ -1174,10 +1191,12 @@ $('pauseToggle').addEventListener('click', async () => {
   button.textContent = next ? '중지 중…' : '시작 중…';
   try {
     const result = await send({ type: 'setPaused', paused: next });
-    view.message = !result.ok ? result.error
-      : next ? '자동 조회를 멈췄습니다. 지금 확인은 계속 쓸 수 있습니다.'
-        : result.changed ? `자동 조회를 다시 시작했습니다. 가격 변동 ${result.changed}건을 찾았습니다.`
-          : '자동 조회를 다시 시작했습니다.';
+    if (!result.ok) view.message = result.error;
+    else if (result.partial) view.message = '';
+    else if (result.reason) view.message = result.reason;
+    else if (next) view.message = '자동 조회를 멈췄습니다. 지금 확인은 계속 쓸 수 있습니다.';
+    else view.message = result.changed ? `자동 조회를 다시 시작했습니다. 가격 변동 ${result.changed}건을 찾았습니다.`
+      : '자동 조회를 다시 시작했습니다.';
   } finally {
     button.disabled = false;
     await load();
@@ -1235,8 +1254,25 @@ $('scopeSeg').addEventListener('click', (event) => {
   render();
 });
 
+let pendingRender = false;
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local') void load();
+  if (area !== 'local') return;
+  if (changes.calls) {
+    view.calls = changes.calls.newValue;
+    renderCalls(Date.now());
+  }
+  const relevant = changes.state || changes.settings || changes.paused ||
+    (changes.history && view.mode === 'trend') ||
+    (changes.stationDetails && (view.mode === 'rivals' || view.openRow));
+  if (changes.state) view.message = '';
+  if (changes.history) view.history = { ...emptyHistory(), ...changes.history.newValue };
+  if (changes.stationDetails) view.details = { ...emptyDetails(), ...changes.stationDetails.newValue };
+  if (!relevant || pendingRender) return;
+  pendingRender = true;
+  requestAnimationFrame(() => {
+    pendingRender = false;
+    void load();
+  });
 });
 
 // 팝업을 열 때 아직 안 본 감시 주유소 변동을 기억해 두고 "새"로 표시한다. 새 변동이 있으면 변동 보기로 연다.

@@ -1,11 +1,15 @@
 import {
+  BACKUP_KEYS,
   DEFAULT_SETTINGS,
   SAFE_LIMIT,
   areaBackfillDate,
   badgeInfo,
   bumpCalls,
+  createCallReservation,
   callsPerCheck,
   callsToday,
+  changeScope,
+  completeHistory,
   defaultWatched,
   detailBudget,
   detailQueue,
@@ -22,6 +26,7 @@ import {
   parseStations,
   recordDay,
   shouldFetch,
+  slotsLeftToday,
   stationEventText,
   watchedEvents
 } from './lib.js';
@@ -30,20 +35,21 @@ const API_BASE = 'https://www.opinet.co.kr/api/';
 const ALARM_NAME = 'price-check';
 const ALARM_PERIOD_MINUTES = 15;
 const MANUAL_GAP_MS = 5 * 60 * 1000;
-const AVERAGE_RETRY_MS = 60 * 60 * 1000;
+const PARTIAL_RETRY_MS = 15 * 60 * 1000;
 const NOTIFICATION_ID = 'price-change';
 const STATION_NOTIFICATION_ID = 'station-change';
 const AREA_RETRY_MS = 60 * 60 * 1000;
 const MAX_BACKFILL_CALLS = 14;
 
 let inflight = null;
+const reserveCall = createCallReservation(chrome.storage.local);
 
-chrome.runtime.onInstalled.addListener(() => { void start(); });
-chrome.runtime.onStartup.addListener(() => { void start(); });
+chrome.runtime.onInstalled.addListener(() => queueChange(start));
+chrome.runtime.onStartup.addListener(() => queueChange(start));
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== ALARM_NAME) return;
-  isPaused().then((paused) => {
+  return isPaused().then((paused) => {
     if (!paused) return refresh({ force: false });
     return undefined;
   }).catch(() => {});
@@ -69,31 +75,53 @@ async function handleMessage(message) {
       return markSeen();
     case 'seenStations':
       return markStationsSeen();
-    case 'restored':
-      await chrome.notifications.clear(NOTIFICATION_ID);
-      await start();
-      return {};
+    case 'restore':
+      return queueChange(async () => {
+        if (message.data.history) {
+          message.data.history = completeHistory(message.data.history, message.data.state || {}, message.data.settings, Date.now());
+        }
+        const missing = BACKUP_KEYS.filter(key => message.data[key] === undefined);
+        await chrome.storage.local.set(message.data);
+        if (missing.length) await chrome.storage.local.remove(missing);
+        await chrome.notifications.clear(NOTIFICATION_ID);
+        await updateBadge(await getState(), await getSettings());
+        return (await isPaused()) ? {} : runRefresh({ force: false });
+      });
     case 'setPaused':
       return setPaused(Boolean(message.paused));
     case 'toggleWatch':
       return toggleWatch(message.id);
     case 'searchStation':
-      return { stations: await searchStation(message.name) };
+      return { stations: await searchStation(message.name, message.apiKey) };
     case 'listAreas':
-      return { areas: await listAreas(message.sido) };
+      return { areas: await listAreas(message.sido, message.apiKey) };
     case 'settingsChanged':
-      if (message.reset) await chrome.storage.local.set({ state: emptyState(), history: emptyHistory() });
-      return refresh({ force: true, ignoreGap: true });
+      return queueChange(async () => {
+        const previous = await getSettings();
+        const settings = { ...message.settings };
+        settings.watched = previous.station?.id === settings.station?.id ? previous.watched : null;
+        const scoped = changeScope(await getState(), await getHistory(), previous, settings);
+        await chrome.storage.local.set({ ...scoped, settings });
+        await updateBadge(scoped.state, settings);
+        return runRefresh({ force: true, ignoreGap: true });
+      });
     default:
       throw new Error('알 수 없는 요청입니다.');
   }
 }
 
 async function start() {
-  await ensureSettings();
+  const settings = await ensureSettings();
+  const history = await getHistory();
+  if (Object.keys(history.days).length) {
+    const completed = completeHistory(history, await getState(), settings, Date.now());
+    if (JSON.stringify(completed.days) !== JSON.stringify(history.days)) {
+      await chrome.storage.local.set({ history: completed });
+    }
+  }
   const alarm = await chrome.alarms.get(ALARM_NAME);
   if (!alarm) await chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
-  if (!(await isPaused())) await refresh({ force: false }).catch(() => {});
+  if (!(await isPaused())) await runRefresh({ force: false }).catch(() => {});
   else await updateBadge(await getState(), await getSettings());
 }
 
@@ -107,9 +135,12 @@ async function setPaused(paused) {
   await chrome.storage.local.set({ paused });
   if (!paused) {
     // 다시 시작하면 갱신 시각과 관계없이 바로 한 번 확인한다.
-    const result = await refresh({ force: true, ignoreGap: true }).catch((error) => ({ error: describe(error) }));
-    await updateBadge(await getState(), await getSettings());
-    return { paused, ...result };
+    try {
+      const result = await refresh({ force: true, ignoreGap: true });
+      return { paused, ...result };
+    } finally {
+      await updateBadge(await getState(), await getSettings());
+    }
   }
   await updateBadge(await getState(), await getSettings());
   return { paused };
@@ -141,9 +172,10 @@ async function ensureSettings() {
     const response = await fetch(chrome.runtime.getURL('local-config.json'));
     const local = response.ok ? await response.json() : {};
     const merged = { ...settings };
-    for (const key of ['apiKey', 'station', 'city', 'taxfreeArea', 'radius']) {
+    for (const key of ['apiKey', 'station', 'city', 'taxfreeArea']) {
       if (!merged[key] && local[key]) merged[key] = local[key];
     }
+    if (saved?.radius == null && local.radius > 0) merged.radius = local.radius;
     if (centersUnset && Array.isArray(local.extraCenters)) merged.extraCenters = local.extraCenters;
     await chrome.storage.local.set({ settings: merged });
     return merged;
@@ -153,15 +185,10 @@ async function ensureSettings() {
 }
 
 async function callApi(path, params, apiKey) {
-  const now = Date.now();
-  const { calls } = await chrome.storage.local.get('calls');
-  if (callsToday(calls, now) >= SAFE_LIMIT) {
-    throw new Error(`오늘 오피넷 호출이 ${SAFE_LIMIT}건을 넘어 내일까지 멈춥니다.`);
-  }
-  await chrome.storage.local.set({ calls: bumpCalls(calls, now) });
+  await reserveCall();
   const url = new URL(path, API_BASE);
   url.search = new URLSearchParams({ code: apiKey, out: 'json', ...params }).toString();
-  const response = await fetch(url, { cache: 'no-store' });
+  const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`오피넷 응답 오류 (${response.status})`);
   const text = await response.text();
   try {
@@ -171,11 +198,17 @@ async function callApi(path, params, apiKey) {
   }
 }
 
+// 이전 조회가 끝난 뒤에만 설정/백업을 교체한다. 중간에 온 일반 조회는 합친다.
+function queueChange(work) {
+  const pending = (inflight || Promise.resolve()).catch(() => {}).then(work).finally(() => {
+    if (inflight === pending) inflight = null;
+  });
+  inflight = pending;
+  return pending;
+}
+
 function refresh(options) {
-  if (!inflight) {
-    inflight = runRefresh(options).finally(() => { inflight = null; });
-  }
-  return inflight;
+  return inflight || queueChange(() => runRefresh(options));
 }
 
 async function runRefresh({ force, ignoreGap = false }) {
@@ -185,100 +218,129 @@ async function runRefresh({ force, ignoreGap = false }) {
   if (!settings.apiKey || !settings.station) {
     return { skipped: true, reason: '설정에서 API 키와 내 주유소를 먼저 정해 주세요.' };
   }
-  if (!force && !shouldFetch(state.fetchedAt, now)) return retryAverage(settings, state, now);
-  if (force && !ignoreGap && state.fetchedAt && now - state.fetchedAt < MANUAL_GAP_MS) {
+  const retry = !force && !shouldFetch(state.attemptedAt || state.fetchedAt, now);
+  if (retry && (state.retried || now - state.attemptedAt < PARTIAL_RETRY_MS ||
+      (!Object.keys(state.gaps).length && !state.missingAverages.length && !state.lastError))) {
+    return { skipped: true };
+  }
+  if (force && !ignoreGap && now - (state.attemptedAt || state.fetchedAt) < MANUAL_GAP_MS) {
     return { skipped: true, reason: '방금 확인했습니다. 5분 뒤에 다시 눌러 주세요.' };
   }
 
-  try {
-    const fetched = await fetchAll(settings);
-    const hasData = Object.values(fetched.lists).some((lists) => lists.near.length || lists.top.length);
-    if (!hasData) throw new Error('오피넷에서 가격을 받지 못했습니다. API 키와 호출 한도를 확인해 주세요.');
-
-    const { state: next, events, stationEvents } = mergeSnapshot(state, fetched, now);
-    let watched = settings.watched;
-    if (!Array.isArray(watched)) {
-      watched = defaultWatched(next, settings.station.id);
-      await chrome.storage.local.set({ settings: { ...settings, watched } });
+  const products = [...settings.products, ...(settings.taxfreeArea ? settings.taxfreeProducts : [])];
+  const requested = retry && !state.lastError ? Object.keys(state.gaps) : products;
+  const needAverage = Boolean(settings.city && (!retry || state.lastError || state.missingAverages.length));
+  if (retry) {
+    const { calls } = await chrome.storage.local.get('calls');
+    const needed = callsPerCheck({
+      ...settings, products: requested.filter(p => settings.products.includes(p)),
+      taxfreeProducts: requested.filter(p => settings.taxfreeProducts.includes(p))
+    }) - (settings.city && !needAverage ? 1 : 0);
+    if (callsToday(calls, now) + needed + slotsLeftToday(now) * callsPerCheck(settings) > SAFE_LIMIT) {
+      return { skipped: true };
     }
-    const alerts = watchedEvents(events, watched);
-    next.unseen = (state.unseen || 0) + alerts.length;
-    next.unseenStations = (state.unseenStations || 0) + stationEvents.length;
-    await chrome.storage.local.set({ state: next });
-    await chrome.storage.local.set({ history: recordDay(await getHistory(), next, { ...settings, watched }, now) });
-    await updateBadge(next, { ...settings, watched });
-    if (settings.notify && alerts.length) notify(alerts);
-    if (settings.notify && stationEvents.length) notifyStations(stationEvents);
-    await updateAreaHistory(settings, now).catch(() => {});
-    await updateDetails({ ...settings, watched }, now).catch(() => {});
-    return { changed: events.length };
-  } catch (error) {
-    const failed = { ...(await getState()), lastError: { at: now, message: describe(error) } };
+  }
+
+  const fetched = await fetchAll(settings, requested, needAverage, state);
+  if (retry && needAverage && !state.lastError) {
+    fetched.average = { ...state.average, ...fetched.average };
+  }
+  const hasData = Object.values(fetched.lists).some(({ near, top }) => near.length || top.length);
+  const current = await getState(); // 수집 중 사용자가 읽은 알림 개수를 반영한다.
+  const attempt = { attemptedAt: now, retried: retry };
+  if (!hasData && requested.length && (!retry || state.lastError)) {
+    const message = Object.values(fetched.gaps)[0] || '오피넷에서 가격을 받지 못했습니다.';
+    const failed = { ...current, ...attempt, lastError: { at: now, message } };
     await chrome.storage.local.set({ state: failed });
-    throw error;
+    await updateBadge(failed, settings);
+    throw new Error(message);
   }
+
+  const { state: next, events, stationEvents } = mergeSnapshot(current, fetched, now);
+  Object.assign(next, attempt, { gaps: fetched.gaps });
+  if (needAverage) {
+    next.averageAt = now;
+    next.missingAverages = settings.products.filter(prod => !next.average[prod]);
+  }
+  const latest = await getSettings();
+  const initialize = !Array.isArray(latest.watched) && settings.products.some(prod => fetched.lists[prod]?.near.length);
+  const watched = initialize ? defaultWatched(next, settings.station.id) : latest.watched;
+  const active = { ...latest, watched };
+  const alerts = watchedEvents(events, watched);
+  next.unseen += alerts.length;
+  next.unseenStations += stationEvents.length;
+  const history = recordDay(await getHistory(), next, active, now);
+  const updates = { state: next, history };
+  if (initialize) updates.settings = active;
+  await chrome.storage.local.set(updates);
+  await updateBadge(next, active);
+  if (active.notify && alerts.length) notify(alerts);
+  if (active.notify && stationEvents.length) notifyStations(stationEvents);
+  const partial = Object.keys(next.gaps).length > 0 || next.missingAverages.length > 0;
+  if (!retry) {
+    await updateAreaHistory(active, now).catch(() => {});
+    await updateDetails(active, now).catch(() => {});
+  }
+  return { changed: events.length, partial };
 }
 
-async function fetchAll(settings) {
-  const { apiKey, station } = settings;
-  const origin = { x: station.x, y: station.y };
+// 가격을 받은 제품은 다른 제품이나 시 평균의 실패와 무관하게 반영한다.
+async function fetchAll(settings, requested, needAverage, state) {
+  const { apiKey, station, city } = settings;
   const lists = {};
-  for (const prod of settings.products) {
-    const near = parseStations(await callApi('aroundAll.do', {
-      x: station.x, y: station.y, radius: settings.radius, sort: 2, prodcd: prod
-    }, apiKey));
-    // 추가 조사 중심의 결과는 뒤에 붙인다. 겹치는 주유소는 합칠 때 앞의 것만 쓴다.
-    for (const center of settings.extraCenters || []) {
-      near.push(...parseStations(await callApi('aroundAll.do', {
-        x: center.x, y: center.y, radius: settings.radius, sort: 2, prodcd: prod
-      }, apiKey), origin));
+  const gaps = {};
+  for (const prod of requested) {
+    const regular = settings.products.includes(prod);
+    const near = [];
+    const coverage = [];
+    let top = [];
+    const read = async (path, params, origin) => {
+      try {
+        return parseStations(await callApi(path, { ...params, prodcd: prod }, apiKey), origin);
+      } catch (error) {
+        gaps[prod] = describe(error);
+        return [];
+      }
+    };
+    if (regular) {
+      const centers = [station, ...settings.extraCenters];
+      for (const [index, center] of centers.entries()) {
+        const rows = await read('aroundAll.do', {
+          x: center.x, y: center.y, radius: settings.radius, sort: 2
+        }, center === station ? null : station);
+        const expected = state.centerCoverage[prod]?.[index] ?? Boolean(index === 0 && state.prices[prod]?.[station.id]);
+        if (!rows.length && expected) gaps[prod] ??= '반경 가격 미수신';
+        coverage.push(rows.length > 0 || expected);
+        near.push(...rows);
+      }
+      if (city) top = await read('lowTop10.do', { area: city.code, cnt: 20 }, station);
+      // 시 최저가만으로 반경 가격표를 교체하지 않는다.
+      if (!near.length && (gaps[prod] || state.nearIds?.[prod]?.length)) top = [];
+      if (city && !top.length) gaps[prod] ??= '시·군 최저가 미수신';
+    } else {
+      top = await read('taxfreeLowTop20.do', { area: settings.taxfreeArea.code, cnt: 20 }, station);
     }
-    const top = settings.city
-      ? parseStations(await callApi('lowTop10.do', { prodcd: prod, area: settings.city.code, cnt: 20 }, apiKey), origin)
-      : [];
-    lists[prod] = { near, top };
+    if (!near.length && !top.length) gaps[prod] ??= '가격 미수신';
+    lists[prod] = { coverage, near, top };
   }
-  if (settings.taxfreeArea) {
-    for (const prod of settings.taxfreeProducts) {
-      const top = parseStations(await callApi('taxfreeLowTop20.do', {
-        prodcd: prod, area: settings.taxfreeArea.code, cnt: 20
-      }, apiKey), origin);
-      lists[prod] = { near: [], top };
+  let average;
+  if (needAverage) {
+    const params = { sido: city.code.slice(0, 2), sigun: city.code };
+    try {
+      average = parseAverages(await callApi('avgSigunPrice.do', params, apiKey));
+    } catch {
+      average = {};
     }
   }
-  return { lists, average: await fetchAverage(settings) };
-}
-
-// 시·군 평균가격. 빈 응답이 오면 한 번 더 요청한다.
-async function fetchAverage(settings) {
-  if (!settings.city) return {};
-  const code = settings.city.code;
-  const params = { sido: code.slice(0, 2), sigun: code };
-  const first = parseAverages(await callApi('avgSigunPrice.do', params, settings.apiKey));
-  if (Object.keys(first).length) return first;
-  return parseAverages(await callApi('avgSigunPrice.do', params, settings.apiKey));
-}
-
-function averageMissing(state, settings) {
-  return Boolean(settings.city) && settings.products.some((prod) => !state.average[prod]);
-}
-
-// 정기 확인 사이에 평균만 비어 있으면 평균만 다시 받는다(1시간에 한 번까지).
-async function retryAverage(settings, state, now) {
-  if (!averageMissing(state, settings)) return { skipped: true };
-  if (state.averageTriedAt && now - state.averageTriedAt < AVERAGE_RETRY_MS) return { skipped: true };
-  await chrome.storage.local.set({ state: { ...state, averageTriedAt: now } });
-  const average = await fetchAverage(settings);
-  const latest = await getState();
-  await chrome.storage.local.set({
-    state: { ...latest, averageTriedAt: now, average: { ...latest.average, ...average } }
-  });
-  return { skipped: true, average: Object.keys(average).length > 0 };
+  return { lists, average, gaps, products: settings.products };
 }
 
 // 시·군 일일 평균(오피넷 확정값). 하루 한 번 최근 7일을 받고, 처음에는 90일 전까지 7일씩 거슬러 채운다.
 async function updateAreaHistory(settings, now) {
   if (!settings.city || !settings.apiKey) return;
+  const { calls } = await chrome.storage.local.get('calls');
+  let budget = SAFE_LIMIT - callsToday(calls, now) - callsPerCheck(settings) * (slotsLeftToday(now) + 1);
+  if (budget <= 0) return;
   const code = settings.city.code;
   const today = kstDate(now);
   let history = await getHistory();
@@ -290,10 +352,11 @@ async function updateAreaHistory(settings, now) {
   await chrome.storage.local.set({ history });
   try {
     if (needsRecent) {
+      budget -= 1;
       const daily = parseAreaDaily(await callApi('areaAvgRecentPrice.do', { area: code }, settings.apiKey));
       if (Object.keys(daily).length) history = { ...mergeArea(history, daily, code), areaUpdatedOn: today };
     }
-    for (let calls = 0; calls < MAX_BACKFILL_CALLS; calls += 1) {
+    for (let calls = 0; calls < Math.min(MAX_BACKFILL_CALLS, budget); calls += 1) {
       const date = areaBackfillDate(history, now);
       if (!date) break;
       const daily = parseAreaDaily(await callApi('dateAreaAvgRecentPrice.do', { area: code, date }, settings.apiKey));
@@ -308,16 +371,7 @@ async function updateAreaHistory(settings, now) {
   } finally {
     // 그사이 저장된 하루 기록(days)은 살리고 평균만 바꾼다.
     const latest = await getHistory();
-    await chrome.storage.local.set({
-      history: {
-        ...latest,
-        area: history.area,
-        areaCode: history.areaCode,
-        areaUpdatedOn: history.areaUpdatedOn,
-        areaBackfillDone: history.areaBackfillDone,
-        areaTriedAt: history.areaTriedAt
-      }
-    });
+    await chrome.storage.local.set({ history: { ...history, days: latest.days } });
   }
 }
 
@@ -421,8 +475,9 @@ async function toggleWatch(id) {
   return { watched: next.watched };
 }
 
-async function searchStation(name) {
+async function searchStation(name, apiKey) {
   const settings = await getSettings();
+  settings.apiKey = apiKey ?? settings.apiKey;
   if (!settings.apiKey) throw new Error('API 키를 먼저 저장해 주세요.');
   const json = await callApi('searchByName.do', { osnm: String(name || '').trim() }, settings.apiKey);
   const list = (json.RESULT && json.RESULT.OIL) || [];
@@ -436,8 +491,9 @@ async function searchStation(name) {
   }));
 }
 
-async function listAreas(sido) {
+async function listAreas(sido, apiKey) {
   const settings = await getSettings();
+  settings.apiKey = apiKey ?? settings.apiKey;
   if (!settings.apiKey) throw new Error('API 키를 먼저 저장해 주세요.');
   const json = await callApi('areaCode.do', sido ? { area: sido } : {}, settings.apiKey);
   const list = (json.RESULT && json.RESULT.OIL) || [];

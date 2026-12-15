@@ -2,6 +2,7 @@ import {
   BACKUP_KEYS,
   DEFAULT_SETTINGS,
   PRODUCTS,
+  SAFE_LIMIT,
   TAXFREE_PRODUCTS,
   UPDATE_HOURS,
   callsPerCheck,
@@ -90,6 +91,7 @@ function updateCost() {
   });
   $('perCheck').textContent = String(perCheck);
   $('perDay').textContent = String(perCheck * UPDATE_HOURS.length);
+  $('budget').textContent = String(SAFE_LIMIT);
 }
 
 async function loadAreas() {
@@ -105,7 +107,7 @@ async function loadAreas() {
   const { areas: cached } = await chrome.storage.local.get('areas');
   let areas = cached && cached.sido === sido ? cached.list : null;
   if (!areas) {
-    const result = await chrome.runtime.sendMessage({ type: 'listAreas', sido });
+    const result = await chrome.runtime.sendMessage({ type: 'listAreas', sido, apiKey: settings.apiKey });
     areas = result.ok ? result.areas : [];
     if (areas.length) await chrome.storage.local.set({ areas: { sido, list: areas } });
   }
@@ -141,9 +143,8 @@ $('stationSearch').addEventListener('click', async () => {
   const typedKey = $('apiKey').value.trim();
   if (typedKey && typedKey !== settings.apiKey) {
     settings = { ...settings, apiKey: typedKey };
-    await chrome.storage.local.set({ settings });
   }
-  const result = await chrome.runtime.sendMessage({ type: 'searchStation', name });
+  const result = await chrome.runtime.sendMessage({ type: 'searchStation', name, apiKey: typedKey });
   if (!result.ok || !result.stations.length) {
     box.append(Object.assign(document.createElement('li'), { textContent: result.ok ? '찾은 주유소가 없습니다.' : result.error }));
     return;
@@ -186,7 +187,6 @@ $('save').addEventListener('click', async () => {
     $('saved').textContent = '일반 제품을 하나 이상 골라 주세요.';
     return;
   }
-  const stationChanged = (pickedStation && pickedStation.id) !== (settings.station && settings.station.id);
   const next = {
     ...settings,
     apiKey: $('apiKey').value.trim(),
@@ -199,19 +199,19 @@ $('save').addEventListener('click', async () => {
     taxfreeArea: areaFrom($('taxfreeArea')),
     products,
     taxfreeProducts: checked($('taxfreeProducts')),
-    notify: $('notify').checked,
-    watched: stationChanged ? null : settings.watched
+    notify: $('notify').checked
   };
-  const reset = stationChanged
-    || next.radius !== settings.radius
-    || centers.map((center) => center.id).join() !== (settings.extraCenters || []).map((center) => center.id).join()
-    || (next.city && next.city.code) !== (settings.city && settings.city.code)
-    || (next.taxfreeArea && next.taxfreeArea.code) !== (settings.taxfreeArea && settings.taxfreeArea.code);
-  await chrome.storage.local.set({ settings: next });
-  settings = next;
-  $('saved').textContent = '저장했습니다. 가격을 다시 확인하는 중…';
-  const result = await chrome.runtime.sendMessage({ type: 'settingsChanged', reset });
-  $('saved').textContent = result.ok ? '저장했습니다.' : `저장했지만 가격 확인에 실패했습니다: ${result.error}`;
+  $('save').disabled = true;
+  $('saved').textContent = '설정 저장 및 가격 확인 중…';
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'settingsChanged', settings: next });
+    settings = { ...DEFAULT_SETTINGS, ...(await chrome.storage.local.get('settings')).settings };
+    $('saved').textContent = !result.ok ? `저장 또는 가격 확인 실패 · ${result.error}`
+      : result.partial ? '저장했습니다. 일부 가격은 팝업에서 확인해 주세요.'
+        : result.reason || '저장했습니다.';
+  } finally {
+    $('save').disabled = false;
+  }
 });
 
 /* ───────── 백업·복원 ───────── */
@@ -262,14 +262,11 @@ $('restoreFile').addEventListener('change', async (event) => {
     return;
   }
   backupStatus('불러오는 중…');
-  const missing = BACKUP_KEYS.filter((key) => data[key] === undefined);
-  if (missing.length) await chrome.storage.local.remove(missing);
-  await chrome.storage.local.set(data);
-  const result = await chrome.runtime.sendMessage({ type: 'restored' });
+  const result = await chrome.runtime.sendMessage({ type: 'restore', data });
   await load();
   backupStatus(result && result.ok
     ? `불러왔습니다. 가격 변동 ${summary.events}건, 하루 기록 ${summary.days}일이 들어왔습니다.`
-    : `불러왔지만 가격 확인에 실패했습니다: ${result ? result.error : ''}`);
+    : `복원 또는 가격 확인 실패 · ${result ? result.error : ''}`);
 });
 
 await load();

@@ -99,6 +99,21 @@ test('내가 바꾼 뒤 3일 안에 같은 방향으로 따라온 곳을 센다'
   assert.equal(lagText(36 * HOUR), '1.5일');
 });
 
+test('연속 변경 뒤 경쟁사의 한 번 인하는 가장 최근 내 인하에만 귀속한다', () => {
+  const events = [
+    move('2026-11-01T09:10:00', 'ME', 1800, 1790),
+    move('2026-11-01T12:10:00', 'Z', 1790, 1780),
+    move('2026-11-01T12:10:00', 'ME', 1790, 1780),
+    move('2026-11-01T16:10:00', 'A', 1800, 1780),
+    move('2026-11-01T19:10:00', 'ME', 1780, 1790),
+    move('2026-11-02T09:10:00', 'B', 1800, 1780)
+  ];
+  const result = reactionsTo(events, 'B027', 'ME', ['A', 'B', 'Z']);
+  assert.equal(result.count.down, 2);
+  assert.deepEqual(result.rows.map(row => row.down.followed), [1, 0, 0]);
+  assert.equal(result.rows[0].down.avgLag, 4 * HOUR);
+});
+
 test('반경 안 명단: 새로 생김, 상표·상호 변경, 이틀 넘게 안 나오면 사라짐, 다시 나타남', () => {
   const t0 = kst('2026-11-01T09:10:00');
   const first = updateRoster({}, { A: { name: '가', brand: 'GSC' }, B: { name: '나', brand: 'SKE' } }, t0);
@@ -177,9 +192,9 @@ test('주유소 상세 정보를 읽고, 받을 순서와 이번에 받을 수�
   assert.equal(slotsLeftToday(now), 2);
   assert.equal(detailBudget({ callsToday: 60, detailsToday: 0, perCheck: 16, now }), DETAIL_PER_RUN);
   assert.equal(detailBudget({ callsToday: 60, detailsToday: 55, perCheck: 16, now }), 5);
-  // 280 - 220 - (16*3+10) = 2
-  assert.equal(detailBudget({ callsToday: 220, detailsToday: 0, perCheck: 16, now }), 2);
-  assert.equal(detailBudget({ callsToday: 260, detailsToday: 0, perCheck: 16, now }), 0);
+  // 180 - 120 - (16*3+10) = 2
+  assert.equal(detailBudget({ callsToday: 120, detailsToday: 0, perCheck: 16, now }), 2);
+  assert.equal(detailBudget({ callsToday: 160, detailsToday: 0, perCheck: 16, now }), 0);
 });
 
 test('백업 파일을 만들고 다시 읽는다', () => {
